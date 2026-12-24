@@ -18,6 +18,15 @@ public final class InstallResultReceiver extends BroadcastReceiver {
         else if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) value = "pending_user_action";
         else value = "failure(" + status + ")" + (message == null || message.isEmpty() ? "" : ": " + message);
         lastStatus = value;
+        if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+            try {
+                Intent confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
+                if (confirm != null) {
+                    confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    context.startActivity(confirm);
+                }
+            } catch (Throwable ignored) {}
+        }
         try {
             context.getSharedPreferences("bridge", Context.MODE_PRIVATE).edit()
                 .putString("install_status", value).apply();

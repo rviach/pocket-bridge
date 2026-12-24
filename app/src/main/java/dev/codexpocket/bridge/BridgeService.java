@@ -436,7 +436,7 @@ public final class BridgeService extends Service {
     }
 
     private JSONObject baseOk() throws Exception {
-        return new JSONObject().put("ok", true).put("version", "0.2.0");
+        return new JSONObject().put("ok", true).put("version", "0.2.1");
     }
 
     private PocketAccessibilityService requireAccessibility() throws Exception {
