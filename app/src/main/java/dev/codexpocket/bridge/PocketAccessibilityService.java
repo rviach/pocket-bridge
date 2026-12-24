@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Path;
 import android.graphics.Rect;
@@ -54,6 +55,7 @@ public final class PocketAccessibilityService extends AccessibilityService {
     @Override protected void onServiceConnected() {
         super.onServiceConnected();
         instance = this;
+        try { startForegroundService(new Intent(this, BridgeService.class)); } catch (Throwable ignored) {}
         try {
             AccessibilityServiceInfo info = getServiceInfo();
             if (info != null) {

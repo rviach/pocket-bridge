@@ -331,6 +331,32 @@ public final class BridgeService extends Service {
             return Response.json(service.clickText(json.optString("text", ""), json.optBoolean("exact", false),
                 json.optString("package", "")));
         }
+        if (path.equals("/apps/apk")) {
+            String pkg = json.optString("package", "");
+            if (pkg.isEmpty()) return Response.error(400, "package is required");
+            ApplicationInfo info = getPackageManager().getApplicationInfo(pkg, 0);
+            File source = new File(info.sourceDir);
+            if (!source.isFile()) return Response.error(404, "APK not found for " + pkg);
+            File downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            if (!downloads.exists()) downloads.mkdirs();
+            String safe = pkg.replaceAll("[^A-Za-z0-9._-]", "_");
+            JSONArray paths = new JSONArray();
+            File base = new File(downloads, safe + "-base.apk");
+            copyFile(source, base);
+            paths.put(base.getAbsolutePath());
+            String[] splits = info.splitSourceDirs;
+            if (splits != null) {
+                for (int i = 0; i < splits.length; i++) {
+                    File split = new File(splits[i]);
+                    if (!split.isFile()) continue;
+                    File splitOut = new File(downloads, safe + "-split-" + i + ".apk");
+                    copyFile(split, splitOut);
+                    paths.put(splitOut.getAbsolutePath());
+                }
+            }
+            return Response.json(baseOk().put("package", pkg).put("path", base.getAbsolutePath())
+                .put("size", base.length()).put("files", paths));
+        }
         if (path.equals("/apps/launch")) {
             String pkg = json.optString("package", "");
             Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
@@ -410,7 +436,7 @@ public final class BridgeService extends Service {
     }
 
     private JSONObject baseOk() throws Exception {
-        return new JSONObject().put("ok", true).put("version", "0.1.0");
+        return new JSONObject().put("ok", true).put("version", "0.2.0");
     }
 
     private PocketAccessibilityService requireAccessibility() throws Exception {
@@ -434,6 +460,17 @@ public final class BridgeService extends Service {
             throw new SecurityException("Path must be inside shared storage: " + rootPath);
         }
         return file;
+    }
+
+    private static void copyFile(File source, File destination) throws IOException {
+        File parent = destination.getParentFile();
+        if (parent != null) parent.mkdirs();
+        try (FileInputStream input = new FileInputStream(source);
+             FileOutputStream output = new FileOutputStream(destination)) {
+            byte[] buffer = new byte[65536];
+            int count;
+            while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
+        }
     }
 
     private static byte[] readFileBytes(File file) throws IOException {
