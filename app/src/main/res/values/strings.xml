@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Pocket Bridge</string>
+    <string name="accessibility_description">Allows Pocket Bridge to inspect the screen and perform taps, swipes and text input on this device for the user\'s own automation.</string>
+</resources>

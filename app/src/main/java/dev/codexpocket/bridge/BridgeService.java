@@ -1,0 +1,520 @@
+package dev.codexpocket.bridge;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInstaller;
+import android.content.pm.PackageManager;
+import android.content.pm.ServiceInfo;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.os.IBinder;
+import android.provider.Settings;
+import android.util.Base64;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+public final class BridgeService extends Service {
+    public static final int PORT = 47654;
+    private static final String CHANNEL_ID = "bridge";
+    private static final int NOTIFICATION_ID = 47564;
+    private static final int MAX_BODY = 100 * 1024 * 1024;
+    private static volatile boolean running;
+
+    private volatile boolean stopped;
+    private ServerSocket serverSocket;
+    private Thread serverThread;
+
+    static boolean isRunning() {
+        return running;
+    }
+
+    static String getToken(Context context) {
+        SharedPreferences prefs = context.getSharedPreferences("bridge", Context.MODE_PRIVATE);
+        String token = prefs.getString("token", null);
+        if (token != null && !token.isEmpty()) return token;
+        byte[] bytes = new byte[24];
+        new SecureRandom().nextBytes(bytes);
+        token = Base64.encodeToString(bytes, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+        prefs.edit().putString("token", token).apply();
+        return token;
+    }
+
+    private static final class Response {
+        final int status;
+        final String contentType;
+        final byte[] body;
+
+        Response(int status, String contentType, byte[] body) {
+            this.status = status;
+            this.contentType = contentType;
+            this.body = body;
+        }
+
+        static Response json(int status, JSONObject value) {
+            return new Response(status, "application/json; charset=utf-8", value.toString().getBytes(StandardCharsets.UTF_8));
+        }
+
+        static Response json(JSONObject value) {
+            return json(200, value);
+        }
+
+        static Response error(int status, String message) {
+            JSONObject value = new JSONObject();
+            try { value.put("ok", false).put("error", message == null ? "error" : message); } catch (Exception ignored) {}
+            return json(status, value);
+        }
+    }
+
+    @Override public void onCreate() {
+        super.onCreate();
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        if (Build.VERSION.SDK_INT >= 26 && manager != null) {
+            NotificationChannel channel = new NotificationChannel(CHANNEL_ID, "Pocket Bridge", NotificationManager.IMPORTANCE_LOW);
+            channel.setDescription("Local automation bridge");
+            manager.createNotificationChannel(channel);
+        }
+        getToken(this);
+    }
+
+    @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        try { startInForeground(); } catch (Exception ignored) {}
+        startServer();
+        return START_STICKY;
+    }
+
+    private void startInForeground() {
+        Intent open = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent pending = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification.Builder builder = Build.VERSION.SDK_INT >= 26
+            ? new Notification.Builder(this, CHANNEL_ID)
+            : new Notification.Builder(this);
+        builder.setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle("Pocket Bridge active")
+            .setContentText("http://127.0.0.1:" + PORT)
+            .setContentIntent(pending)
+            .setOngoing(true);
+        Notification notification = builder.build();
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        } else {
+            startForeground(NOTIFICATION_ID, notification);
+        }
+    }
+
+    private void startServer() {
+        if (serverThread != null && serverThread.isAlive()) return;
+        stopped = false;
+        serverThread = new Thread(() -> {
+            try {
+                ServerSocket socket = new ServerSocket();
+                socket.setReuseAddress(true);
+                socket.bind(new InetSocketAddress("127.0.0.1", PORT), 16);
+                serverSocket = socket;
+                running = true;
+                while (!stopped && !socket.isClosed()) {
+                    Socket client = socket.accept();
+                    Thread worker = new Thread(() -> handleClient(client), "bridge-client");
+                    worker.setDaemon(true);
+                    worker.start();
+                }
+            } catch (Exception ignored) {
+            } finally {
+                running = false;
+                try { if (serverSocket != null) serverSocket.close(); } catch (Exception ignored) {}
+                serverSocket = null;
+            }
+        }, "bridge-server");
+        serverThread.setDaemon(true);
+        serverThread.start();
+    }
+
+    @Override public void onDestroy() {
+        stopped = true;
+        running = false;
+        try { if (serverSocket != null) serverSocket.close(); } catch (Exception ignored) {}
+        serverSocket = null;
+        super.onDestroy();
+    }
+
+    @Override public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    private void handleClient(Socket client) {
+        try {
+            client.setSoTimeout(30000);
+            InputStream input = client.getInputStream();
+            OutputStream output = client.getOutputStream();
+            String requestLine = readLine(input);
+            if (requestLine == null || requestLine.isEmpty()) return;
+            String[] parts = requestLine.split(" ");
+            if (parts.length < 2) {
+                writeResponse(output, Response.error(400, "Bad request"));
+                return;
+            }
+            String method = parts[0].toUpperCase(Locale.ROOT);
+            String path = parts[1];
+            int query = path.indexOf('?');
+            if (query >= 0) path = path.substring(0, query);
+            Map<String, String> headers = new HashMap<>();
+            String line;
+            while ((line = readLine(input)) != null && !line.isEmpty()) {
+                int colon = line.indexOf(':');
+                if (colon > 0) headers.put(line.substring(0, colon).trim().toLowerCase(Locale.ROOT),
+                    line.substring(colon + 1).trim());
+            }
+            int contentLength = 0;
+            try { contentLength = Integer.parseInt(headers.getOrDefault("content-length", "0")); }
+            catch (Exception ignored) {}
+            if (contentLength < 0 || contentLength > MAX_BODY) {
+                writeResponse(output, Response.error(413, "Request body too large"));
+                return;
+            }
+            byte[] body = new byte[contentLength];
+            int read = 0;
+            while (read < contentLength) {
+                int count = input.read(body, read, contentLength - read);
+                if (count < 0) break;
+                read += count;
+            }
+            Response response;
+            try {
+                String auth = headers.getOrDefault("authorization", "");
+                boolean authed = auth.equals("Bearer " + getToken(this));
+                if (!authed && !(method.equals("GET") && path.equals("/health"))) {
+                    response = Response.error(401, "Unauthorized: send Authorization: Bearer <token>");
+                } else {
+                    response = route(method, path, body);
+                }
+            } catch (Throwable error) {
+                response = Response.error(500, error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage());
+            }
+            writeResponse(output, response);
+        } catch (Throwable ignored) {
+        } finally {
+            try { client.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    private static String readLine(InputStream input) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        int value;
+        while ((value = input.read()) != -1) {
+            if (value == '\n') break;
+            if (value != '\r') out.write(value);
+            if (out.size() > 16384) throw new IOException("Header line too long");
+        }
+        if (value == -1 && out.size() == 0) return null;
+        return out.toString("UTF-8");
+    }
+
+    private static void writeResponse(OutputStream output, Response response) throws IOException {
+        String headers = "HTTP/1.1 " + response.status + " " + statusText(response.status) + "\r\n" +
+            "Content-Type: " + response.contentType + "\r\n" +
+            "Content-Length: " + response.body.length + "\r\n" +
+            "Connection: close\r\n\r\n";
+        output.write(headers.getBytes(StandardCharsets.ISO_8859_1));
+        output.write(response.body);
+        output.flush();
+    }
+
+    private static String statusText(int status) {
+        switch (status) {
+            case 200: return "OK";
+            case 400: return "Bad Request";
+            case 401: return "Unauthorized";
+            case 404: return "Not Found";
+            case 413: return "Payload Too Large";
+            case 503: return "Service Unavailable";
+            default: return "Error";
+        }
+    }
+
+    private Response route(String method, String path, byte[] body) throws Exception {
+        if (method.equals("GET") && path.equals("/health")) {
+            JSONObject out = baseOk();
+            out.put("accessibility", PocketAccessibilityService.isEnabled(this));
+            out.put("storage", Environment.isExternalStorageManager());
+            out.put("installPermission", getPackageManager().canRequestPackageInstalls());
+            out.put("installStatus", getSharedPreferences("bridge", MODE_PRIVATE).getString("install_status", "none"));
+            return Response.json(out);
+        }
+        if (method.equals("GET") && path.equals("/ui/tree")) {
+            PocketAccessibilityService service = PocketAccessibilityService.get();
+            if (service == null) return Response.error(503, "Accessibility service is not enabled");
+            return Response.json(service.dumpTree());
+        }
+        if (method.equals("GET") && path.equals("/screenshot")) {
+            PocketAccessibilityService service = PocketAccessibilityService.get();
+            if (service == null) return Response.error(503, "Accessibility service is not enabled");
+            byte[] png = service.screenshotPng();
+            return new Response(200, "image/png", png);
+        }
+        if (method.equals("GET") && path.equals("/apps")) {
+            PackageManager pm = getPackageManager();
+            List<ApplicationInfo> applications = pm.getInstalledApplications(0);
+            List<String[]> rows = new ArrayList<>();
+            for (ApplicationInfo app : applications) {
+                String label = String.valueOf(pm.getApplicationLabel(app));
+                boolean launchable = pm.getLaunchIntentForPackage(app.packageName) != null;
+                rows.add(new String[]{label, app.packageName, launchable ? "1" : "0"});
+            }
+            Collections.sort(rows, (left, right) -> left[0].compareToIgnoreCase(right[0]));
+            JSONArray apps = new JSONArray();
+            for (String[] row : rows) {
+                apps.put(new JSONObject().put("label", row[0]).put("package", row[1]).put("launchable", row[2].equals("1")));
+            }
+            return Response.json(baseOk().put("apps", apps));
+        }
+        if (method.equals("GET") && path.equals("/install/status")) {
+            return Response.json(baseOk().put("status",
+                getSharedPreferences("bridge", MODE_PRIVATE).getString("install_status", "none")));
+        }
+        if (!method.equals("POST")) return Response.error(404, "Unknown endpoint");
+        JSONObject json = body.length == 0 ? new JSONObject() : new JSONObject(new String(body, StandardCharsets.UTF_8));
+
+        if (path.equals("/ui/tap")) {
+            PocketAccessibilityService service = requireAccessibility();
+            boolean ok = service.tap((float) json.getDouble("x"), (float) json.getDouble("y"));
+            return Response.json(baseOk().put("ok", ok));
+        }
+        if (path.equals("/ui/swipe")) {
+            PocketAccessibilityService service = requireAccessibility();
+            boolean ok = service.swipe(
+                (float) json.getDouble("x1"), (float) json.getDouble("y1"),
+                (float) json.getDouble("x2"), (float) json.getDouble("y2"),
+                json.optLong("duration", 300L));
+            return Response.json(baseOk().put("ok", ok));
+        }
+        if (path.equals("/ui/text")) {
+            PocketAccessibilityService service = requireAccessibility();
+            boolean ok = service.setText(json.optString("text", ""));
+            return Response.json(baseOk().put("ok", ok));
+        }
+        if (path.equals("/ui/key")) {
+            PocketAccessibilityService service = requireAccessibility();
+            boolean ok = service.key(json.optString("key", ""));
+            return Response.json(baseOk().put("ok", ok));
+        }
+        if (path.equals("/ui/clickText")) {
+            PocketAccessibilityService service = requireAccessibility();
+            return Response.json(service.clickText(json.optString("text", ""), json.optBoolean("exact", false),
+                json.optString("package", "")));
+        }
+        if (path.equals("/apps/launch")) {
+            String pkg = json.optString("package", "");
+            Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
+            if (launch == null) return Response.error(404, "No launch intent for package " + pkg);
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(launch);
+            return Response.json(baseOk().put("ok", true));
+        }
+        if (path.equals("/open")) {
+            String url = json.optString("url", "");
+            if (url.isEmpty()) return Response.error(400, "url is required");
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+            return Response.json(baseOk().put("ok", true));
+        }
+        if (path.equals("/fs/list")) {
+            File file = resolveExternalPath(json.optString("path", "/sdcard"));
+            if (!file.exists()) return Response.error(404, "Not found: " + file.getAbsolutePath());
+            if (!file.isDirectory()) return Response.error(400, "Not a directory: " + file.getAbsolutePath());
+            File[] children = file.listFiles();
+            if (children == null) children = new File[0];
+            List<File> list = new ArrayList<>();
+            Collections.addAll(list, children);
+            Collections.sort(list, (a, b) -> {
+                if (a.isDirectory() != b.isDirectory()) return a.isDirectory() ? -1 : 1;
+                return a.getName().compareToIgnoreCase(b.getName());
+            });
+            JSONArray items = new JSONArray();
+            for (File child : list) {
+                items.put(new JSONObject()
+                    .put("name", child.getName())
+                    .put("path", child.getAbsolutePath())
+                    .put("dir", child.isDirectory())
+                    .put("size", child.isFile() ? child.length() : 0));
+            }
+            return Response.json(baseOk().put("path", file.getAbsolutePath()).put("items", items));
+        }
+        if (path.equals("/fs/read")) {
+            File file = resolveExternalPath(json.optString("path", ""));
+            if (!file.isFile()) return Response.error(404, "File not found");
+            if (file.length() > 25L * 1024L * 1024L) return Response.error(413, "File too large (max 25 MB)");
+            byte[] data = readFileBytes(file);
+            return Response.json(baseOk().put("path", file.getAbsolutePath())
+                .put("size", data.length).put("base64", Base64.encodeToString(data, Base64.NO_WRAP)));
+        }
+        if (path.equals("/fs/write")) {
+            File file = resolveExternalPath(json.optString("path", ""));
+            byte[] data;
+            if (json.has("base64")) data = Base64.decode(json.getString("base64"), Base64.DEFAULT);
+            else data = json.optString("text", "").getBytes(StandardCharsets.UTF_8);
+            File parent = file.getParentFile();
+            if (parent != null) parent.mkdirs();
+            try (FileOutputStream output = new FileOutputStream(file)) {
+                output.write(data);
+            }
+            return Response.json(baseOk().put("path", file.getAbsolutePath()).put("size", data.length));
+        }
+        if (path.equals("/fs/delete")) {
+            File file = resolveExternalPath(json.optString("path", ""));
+            if (!file.exists()) return Response.error(404, "Not found");
+            deleteRecursive(file);
+            return Response.json(baseOk().put("ok", true));
+        }
+        if (path.equals("/install")) {
+            File apk;
+            if (json.has("url") && !json.optString("url", "").isEmpty()) {
+                apk = downloadFile(json.getString("url"));
+            } else {
+                apk = resolveExternalPath(json.optString("path", ""));
+            }
+            if (!apk.isFile()) return Response.error(404, "APK not found");
+            installApk(apk, json.optBoolean("autoConfirm", true));
+            return Response.json(baseOk().put("ok", true).put("status", "install requested").put("size", apk.length()));
+        }
+        return Response.error(404, "Unknown endpoint: " + path);
+    }
+
+    private JSONObject baseOk() throws Exception {
+        return new JSONObject().put("ok", true).put("version", "0.1.0");
+    }
+
+    private PocketAccessibilityService requireAccessibility() throws Exception {
+        PocketAccessibilityService service = PocketAccessibilityService.get();
+        if (service == null) throw new IllegalStateException("Accessibility service is not enabled");
+        return service;
+    }
+
+    private File resolveExternalPath(String path) throws Exception {
+        File root = Environment.getExternalStorageDirectory();
+        String rootPath = root.getCanonicalPath();
+        String value = path == null ? "" : path.trim();
+        if (value.isEmpty()) value = root.getAbsolutePath();
+        if (value.equals("/sdcard")) value = root.getAbsolutePath();
+        else if (value.startsWith("/sdcard/")) value = root.getAbsolutePath() + value.substring("/sdcard".length());
+        File file = new File(value);
+        if (!file.isAbsolute()) file = new File(root, value);
+        file = file.getCanonicalFile();
+        String canonical = file.getCanonicalPath();
+        if (!canonical.equals(rootPath) && !canonical.startsWith(rootPath + File.separator)) {
+            throw new SecurityException("Path must be inside shared storage: " + rootPath);
+        }
+        return file;
+    }
+
+    private static byte[] readFileBytes(File file) throws IOException {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        try (FileInputStream input = new FileInputStream(file)) {
+            byte[] buffer = new byte[65536];
+            int count;
+            while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
+        }
+        return output.toByteArray();
+    }
+
+    private static void deleteRecursive(File file) throws IOException {
+        if (file.isDirectory()) {
+            File[] children = file.listFiles();
+            if (children != null) for (File child : children) deleteRecursive(child);
+        }
+        if (!file.delete()) throw new IOException("Could not delete " + file.getAbsolutePath());
+    }
+
+    private File downloadFile(String url) throws Exception {
+        File destination = new File(getCacheDir(), "pocket-install.apk");
+        HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
+        connection.setInstanceFollowRedirects(true);
+        connection.setConnectTimeout(20000);
+        connection.setReadTimeout(120000);
+        connection.setRequestProperty("User-Agent", "PocketBridge/0.1");
+        connection.setRequestProperty("Accept", "application/octet-stream, */*");
+        try {
+            int code = connection.getResponseCode();
+            if (code < 200 || code >= 300) throw new IOException("Download failed: HTTP " + code);
+            try (InputStream input = connection.getInputStream();
+                 FileOutputStream output = new FileOutputStream(destination)) {
+                byte[] buffer = new byte[65536];
+                int count;
+                long total = 0;
+                while ((count = input.read(buffer)) != -1) {
+                    total += count;
+                    if (total > 200L * 1024L * 1024L) throw new IOException("APK too large");
+                    output.write(buffer, 0, count);
+                }
+            }
+        } finally {
+            connection.disconnect();
+        }
+        return destination;
+    }
+
+    private void installApk(File apk, boolean autoConfirm) throws Exception {
+        if (!getPackageManager().canRequestPackageInstalls()) {
+            try {
+                Intent intent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName()));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(intent);
+            } catch (Exception ignored) {}
+            throw new IllegalStateException("Install permission not granted: enable 'Install unknown apps' for Pocket Bridge and retry");
+        }
+        PackageInstaller installer = getPackageManager().getPackageInstaller();
+        PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+        params.setSize(apk.length());
+        int sessionId = installer.createSession(params);
+        PackageInstaller.Session session = installer.openSession(sessionId);
+        try {
+            try (FileInputStream input = new FileInputStream(apk);
+                 OutputStream output = session.openWrite("base.apk", 0, apk.length())) {
+                byte[] buffer = new byte[65536];
+                int count;
+                while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
+                session.fsync(output);
+            }
+            Intent resultIntent = new Intent(this, InstallResultReceiver.class).setAction(InstallResultReceiver.ACTION_RESULT);
+            PendingIntent pending = PendingIntent.getBroadcast(this, sessionId, resultIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);
+            session.commit(pending.getIntentSender());
+        } finally {
+            session.close();
+        }
+        getSharedPreferences("bridge", MODE_PRIVATE).edit().putString("install_status", "pending").apply();
+        if (autoConfirm) {
+            PocketAccessibilityService service = PocketAccessibilityService.get();
+            if (service != null) service.startAutoConfirmInstall();
+        }
+    }
+}
