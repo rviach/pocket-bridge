@@ -28,6 +28,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.RandomAccessFile;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
@@ -398,10 +399,21 @@ public final class BridgeService extends Service {
         if (path.equals("/fs/read")) {
             File file = resolveExternalPath(json.optString("path", ""));
             if (!file.isFile()) return Response.error(404, "File not found");
-            if (file.length() > 25L * 1024L * 1024L) return Response.error(413, "File too large (max 25 MB)");
-            byte[] data = readFileBytes(file);
+            long total = file.length();
+            long offset = Math.max(0L, json.optLong("offset", 0L));
+            if (offset > total) return Response.error(400, "offset is past end of file");
+            long length = json.optLong("length", 0L);
+            if (length <= 0) length = total - offset;
+            length = Math.min(length, total - offset);
+            if (length > 25L * 1024L * 1024L) return Response.error(413, "Chunk too large (max 25 MB)");
+            byte[] data = new byte[(int) length];
+            try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+                raf.seek(offset);
+                raf.readFully(data);
+            }
             return Response.json(baseOk().put("path", file.getAbsolutePath())
-                .put("size", data.length).put("base64", Base64.encodeToString(data, Base64.NO_WRAP)));
+                .put("offset", offset).put("total", total).put("size", data.length)
+                .put("base64", Base64.encodeToString(data, Base64.NO_WRAP)));
         }
         if (path.equals("/fs/write")) {
             File file = resolveExternalPath(json.optString("path", ""));
@@ -436,7 +448,7 @@ public final class BridgeService extends Service {
     }
 
     private JSONObject baseOk() throws Exception {
-        return new JSONObject().put("ok", true).put("version", "0.2.2");
+        return new JSONObject().put("ok", true).put("version", "0.3.0");
     }
 
     private PocketAccessibilityService requireAccessibility() throws Exception {
