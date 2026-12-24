@@ -5,6 +5,8 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -358,6 +360,21 @@ public final class BridgeService extends Service {
             return Response.json(baseOk().put("package", pkg).put("path", base.getAbsolutePath())
                 .put("size", base.length()).put("files", paths));
         }
+        if (path.equals("/clipboard/set")) {
+            String text = json.optString("text", "");
+            ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (clipboard == null) return Response.error(503, "Clipboard unavailable");
+            clipboard.setPrimaryClip(ClipData.newPlainText("pocket", text));
+            return Response.json(baseOk().put("ok", true).put("length", text.length()));
+        }
+        if (path.equals("/clipboard/get")) {
+            ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (clipboard == null || !clipboard.hasPrimaryClip() || clipboard.getPrimaryClip() == null) {
+                return Response.json(baseOk().put("text", ""));
+            }
+            CharSequence text = clipboard.getPrimaryClip().getItemAt(0).coerceToText(this);
+            return Response.json(baseOk().put("text", text == null ? "" : text.toString()));
+        }
         if (path.equals("/apps/launch")) {
             String pkg = json.optString("package", "");
             Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
@@ -448,7 +465,7 @@ public final class BridgeService extends Service {
     }
 
     private JSONObject baseOk() throws Exception {
-        return new JSONObject().put("ok", true).put("version", "0.3.0");
+        return new JSONObject().put("ok", true).put("version", "0.4.0");
     }
 
     private PocketAccessibilityService requireAccessibility() throws Exception {
