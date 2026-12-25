@@ -13,6 +13,7 @@ import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.net.Uri;
 import android.app.KeyguardManager;
@@ -47,6 +48,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
+
+import rikka.shizuku.Shizuku;
+import rikka.shizuku.ShizukuRemoteProcess;
 
 public final class BridgeService extends Service {
     public static final int PORT = 47654;
@@ -305,6 +310,12 @@ public final class BridgeService extends Service {
             return Response.json(baseOk().put("status",
                 getSharedPreferences("bridge", MODE_PRIVATE).getString("install_status", "none")));
         }
+        if (method.equals("GET") && path.equals("/device/state")) {
+            return Response.json(deviceState());
+        }
+        if (method.equals("GET") && path.equals("/shizuku/status")) {
+            return Response.json(shizukuStatus());
+        }
         if (!method.equals("POST")) return Response.error(404, "Unknown endpoint");
         JSONObject json = body.length == 0 ? new JSONObject() : new JSONObject(new String(body, StandardCharsets.UTF_8));
 
@@ -336,9 +347,6 @@ public final class BridgeService extends Service {
             return Response.json(service.clickText(json.optString("text", ""), json.optBoolean("exact", false),
                 json.optString("package", "")));
         }
-        if (path.equals("/device/state")) {
-            return Response.json(deviceState());
-        }
         if (path.equals("/device/wake") || path.equals("/device/unlock")) {
             boolean dismiss = path.equals("/device/unlock");
             Intent wake = new Intent(this, WakeActivity.class)
@@ -356,6 +364,24 @@ public final class BridgeService extends Service {
             }
             try { Thread.sleep(dismiss ? 350 : 250); } catch (InterruptedException ignored) {}
             return Response.json(deviceState());
+        }
+        if (path.equals("/shizuku/request")) {
+            JSONObject state = shizukuStatus();
+            if (!state.optBoolean("running")) return Response.error(503, "Shizuku is not running");
+            if (!state.optBoolean("authorized")) {
+                Shizuku.requestPermission(9771);
+                try { Thread.sleep(500); } catch (InterruptedException ignored) {}
+            }
+            return Response.json(shizukuStatus().put("requested", true));
+        }
+        if (path.equals("/shell")) {
+            String command = json.optString("command", "");
+            if (command.isEmpty()) return Response.error(400, "command is required");
+            if (!Shizuku.pingBinder()) return Response.error(503, "Shizuku is not running");
+            if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                return Response.error(403, "Shizuku permission not granted");
+            }
+            return Response.json(runShell(command, json.optLong("timeout", 120000L)));
         }
         if (path.equals("/apps/apk")) {
             String pkg = json.optString("package", "");
@@ -481,13 +507,32 @@ public final class BridgeService extends Service {
                 apk = resolveExternalPath(json.optString("path", ""));
             }
             if (!apk.isFile()) return Response.error(404, "APK not found");
+            try {
+                JSONObject sz = shizukuStatus();
+                if (sz.optBoolean("running") && sz.optBoolean("authorized")) {
+                    JSONObject result = runShell("pm install -r " + shellQuote(apk.getAbsolutePath()), 120000L);
+                    String stdout = result.optString("stdout", "");
+                    String stderr = result.optString("stderr", "");
+                    if (result.optInt("exit", -1) == 0 && stdout.contains("Success")) {
+                        getSharedPreferences("bridge", MODE_PRIVATE).edit().putString("install_status", "success").apply();
+                        return Response.json(baseOk().put("ok", true).put("status", "installed_silently")
+                            .put("size", apk.length()).put("stdout", stdout.trim()));
+                    }
+                    if (result.optInt("exit", -1) == 0 || stderr.contains("INSTALL_FAILED")) {
+                        return Response.error(500, (stderr.isEmpty() ? stdout : stderr).trim());
+                    }
+                }
+            } catch (Throwable ignored) {}
             boolean autoConfirm = json.optBoolean("autoConfirm", true);
             if (autoConfirm) {
-                try {
-                    startActivity(new Intent(this, WakeActivity.class).addFlags(
-                        Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
-                    Thread.sleep(700);
-                } catch (Exception ignored) {}
+                JSONObject state = deviceState();
+                if (!state.optBoolean("ready")) {
+                    try {
+                        startActivity(new Intent(this, WakeActivity.class).addFlags(
+                            Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+                        Thread.sleep(900);
+                    } catch (Exception ignored) {}
+                }
             }
             installApk(apk, autoConfirm);
             return Response.json(baseOk().put("ok", true).put("status", "install requested").put("size", apk.length()));
@@ -495,8 +540,95 @@ public final class BridgeService extends Service {
         return Response.error(404, "Unknown endpoint: " + path);
     }
 
+    private JSONObject shizukuStatus() throws Exception {
+        JSONObject out = baseOk();
+        boolean installed = false;
+        try {
+            getPackageManager().getPackageInfo("moe.shizuku.privileged.api", 0);
+            installed = true;
+        } catch (Exception ignored) {}
+        boolean running = false;
+        boolean authorized = false;
+        int uid = -1;
+        int version = -1;
+        try {
+            running = Shizuku.pingBinder();
+            if (running) {
+                authorized = Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED;
+                try { uid = Shizuku.getUid(); } catch (Throwable ignored) {}
+                try { version = Shizuku.getVersion(); } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+        out.put("installed", installed);
+        out.put("running", running);
+        out.put("authorized", authorized);
+        out.put("uid", uid);
+        out.put("shizukuVersion", version);
+        return out;
+    }
+
+    private JSONObject runShell(String command, long timeoutMs) throws Exception {
+        JSONObject out = baseOk();
+        java.lang.reflect.Method newProcess = Shizuku.class.getDeclaredMethod(
+            "newProcess", String[].class, String[].class, String.class);
+        newProcess.setAccessible(true);
+        ShizukuRemoteProcess process = (ShizukuRemoteProcess) newProcess.invoke(
+            null, new String[]{"/system/bin/sh", "-c", command}, null, null);
+        try { process.getOutputStream().close(); } catch (Throwable ignored) {}
+        final byte[][] stdout = new byte[1][];
+        final byte[][] stderr = new byte[1][];
+        Thread outThread = new Thread(() -> {
+            try { stdout[0] = drainLimited(process.getInputStream(), 1024 * 1024); }
+            catch (Throwable ignored) { stdout[0] = new byte[0]; }
+        }, "shell-stdout");
+        Thread errThread = new Thread(() -> {
+            try { stderr[0] = drainLimited(process.getErrorStream(), 512 * 1024); }
+            catch (Throwable ignored) { stderr[0] = new byte[0]; }
+        }, "shell-stderr");
+        outThread.setDaemon(true);
+        errThread.setDaemon(true);
+        outThread.start();
+        errThread.start();
+        boolean finished = process.waitForTimeout(Math.max(1000L, timeoutMs), TimeUnit.MILLISECONDS);
+        if (!finished) {
+            try { process.destroy(); } catch (Throwable ignored) {}
+            outThread.join(1000);
+            errThread.join(1000);
+            out.put("exit", -1);
+            out.put("stdout", stdout[0] == null ? "" : new String(stdout[0], StandardCharsets.UTF_8));
+            out.put("stderr", "Command timed out");
+            return out;
+        }
+        int exit = process.exitValue();
+        outThread.join(2000);
+        errThread.join(2000);
+        out.put("exit", exit);
+        out.put("stdout", stdout[0] == null ? "" : new String(stdout[0], StandardCharsets.UTF_8));
+        out.put("stderr", stderr[0] == null ? "" : new String(stderr[0], StandardCharsets.UTF_8));
+        return out;
+    }
+
+    private static byte[] drainLimited(InputStream input, int limit) throws IOException {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        int total = 0;
+        int count;
+        while ((count = input.read(buffer)) != -1) {
+            if (total < limit) {
+                int take = Math.min(count, limit - total);
+                output.write(buffer, 0, take);
+                total += take;
+            }
+        }
+        return output.toByteArray();
+    }
+
+    private static String shellQuote(String value) {
+        return "'" + value.replace("'", "'\\''") + "'";
+    }
+
     private JSONObject baseOk() throws Exception {
-        return new JSONObject().put("ok", true).put("version", "0.5.0");
+        return new JSONObject().put("ok", true).put("version", "0.6.2");
     }
 
     private JSONObject deviceState() throws Exception {
