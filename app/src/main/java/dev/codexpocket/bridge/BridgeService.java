@@ -15,7 +15,9 @@ import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.net.Uri;
+import android.app.KeyguardManager;
 import android.os.Build;
+import android.os.PowerManager;
 import android.os.Environment;
 import android.os.IBinder;
 import android.provider.Settings;
@@ -334,6 +336,27 @@ public final class BridgeService extends Service {
             return Response.json(service.clickText(json.optString("text", ""), json.optBoolean("exact", false),
                 json.optString("package", "")));
         }
+        if (path.equals("/device/state")) {
+            return Response.json(deviceState());
+        }
+        if (path.equals("/device/wake") || path.equals("/device/unlock")) {
+            boolean dismiss = path.equals("/device/unlock");
+            Intent wake = new Intent(this, WakeActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            startActivity(wake);
+            if (dismiss) {
+                try { Thread.sleep(700); } catch (InterruptedException ignored) {}
+                KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+                if (km != null && km.isKeyguardLocked() && !km.isDeviceSecure()) {
+                    PocketAccessibilityService service = PocketAccessibilityService.get();
+                    if (service != null) {
+                        try { service.swipe(540f, 2100f, 540f, 500f, 300L); } catch (Exception ignored) {}
+                    }
+                }
+            }
+            try { Thread.sleep(dismiss ? 350 : 250); } catch (InterruptedException ignored) {}
+            return Response.json(deviceState());
+        }
         if (path.equals("/apps/apk")) {
             String pkg = json.optString("package", "");
             if (pkg.isEmpty()) return Response.error(400, "package is required");
@@ -458,14 +481,36 @@ public final class BridgeService extends Service {
                 apk = resolveExternalPath(json.optString("path", ""));
             }
             if (!apk.isFile()) return Response.error(404, "APK not found");
-            installApk(apk, json.optBoolean("autoConfirm", true));
+            boolean autoConfirm = json.optBoolean("autoConfirm", true);
+            if (autoConfirm) {
+                try {
+                    startActivity(new Intent(this, WakeActivity.class).addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+                    Thread.sleep(700);
+                } catch (Exception ignored) {}
+            }
+            installApk(apk, autoConfirm);
             return Response.json(baseOk().put("ok", true).put("status", "install requested").put("size", apk.length()));
         }
         return Response.error(404, "Unknown endpoint: " + path);
     }
 
     private JSONObject baseOk() throws Exception {
-        return new JSONObject().put("ok", true).put("version", "0.4.0");
+        return new JSONObject().put("ok", true).put("version", "0.5.0");
+    }
+
+    private JSONObject deviceState() throws Exception {
+        JSONObject out = baseOk();
+        PowerManager power = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        KeyguardManager keyguard = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+        boolean screenOn = power != null && power.isInteractive();
+        boolean locked = keyguard != null && keyguard.isKeyguardLocked();
+        boolean secure = keyguard != null && keyguard.isDeviceSecure();
+        out.put("screenOn", screenOn);
+        out.put("keyguardLocked", locked);
+        out.put("deviceSecure", secure);
+        out.put("ready", screenOn && !locked);
+        return out;
     }
 
     private PocketAccessibilityService requireAccessibility() throws Exception {
