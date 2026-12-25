@@ -510,7 +510,10 @@ public final class BridgeService extends Service {
             try {
                 JSONObject sz = shizukuStatus();
                 if (sz.optBoolean("running") && sz.optBoolean("authorized")) {
-                    JSONObject result = runShell("pm install -r " + shellQuote(apk.getAbsolutePath()), 120000L);
+                    String tmp = "/data/local/tmp/pocket-install-" + System.currentTimeMillis() + ".apk";
+                    String command = "cp " + shellQuote(apk.getAbsolutePath()) + " " + shellQuote(tmp)
+                        + " && pm install -r " + shellQuote(tmp) + "; rc=$?; rm -f " + shellQuote(tmp) + "; exit $rc";
+                    JSONObject result = runShell(command, 120000L);
                     String stdout = result.optString("stdout", "");
                     String stderr = result.optString("stderr", "");
                     if (result.optInt("exit", -1) == 0 && stdout.contains("Success")) {
@@ -628,7 +631,7 @@ public final class BridgeService extends Service {
     }
 
     private JSONObject baseOk() throws Exception {
-        return new JSONObject().put("ok", true).put("version", "0.6.2");
+        return new JSONObject().put("ok", true).put("version", "0.6.3");
     }
 
     private JSONObject deviceState() throws Exception {
